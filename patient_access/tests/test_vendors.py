@@ -1,5 +1,7 @@
 """Building one vendor's settings from what the host's row says."""
 
+import logging
+
 import pytest
 
 from patient_access.core.profiles import USCDI_PROFILE
@@ -8,8 +10,8 @@ from patient_access.core.vendors import check_query_override, overridable_rows, 
 from patient_access.core.vocab import ScopeVersion, TypeChoice
 
 
-def query_of(settings, label):
-    return next(q.query for q in settings.fetch.queries if q.label == label)
+def row(settings, row_id):
+    return next(q for q in settings.fetch.queries if q.id == row_id)
 
 
 def test_by_default_a_vendor_gets_the_uscdi_table_v1_scopes_the_base_scopes_and_our_checklist():
@@ -27,62 +29,92 @@ def test_the_host_adds_scopes_to_the_base_set_and_sets_the_type_choice():
     assert settings.type_choice is TypeChoice.EHR
 
 
-def test_a_v2_vendor_requests_v2_scopes():
-    settings = vendor_settings(vendor_name="v2 EHR", client_id="c", scope_version=ScopeVersion.V2)
-    assert settings.registration.scopes(["patient/Observation.read"])[-1] == "patient/Observation.rs"
+def test_a_v2_vendor_requests_every_resource_scope_in_v2_including_the_hosts_extra_ones():
+    settings = vendor_settings(
+        vendor_name="v2 EHR", client_id="c", extra_scopes=("patient/Binary.read",), scope_version=ScopeVersion.V2
+    )
+    assert settings.registration.scopes(["patient/Observation.read"]) == (
+        *BASE_SCOPES,
+        "patient/Binary.rs",
+        "patient/Observation.rs",
+    )
 
 
-def test_an_override_replaces_only_its_row_and_keeps_the_rest_of_it():
+def test_a_v1_vendor_requests_the_hosts_extra_scopes_as_written():
+    settings = vendor_settings(vendor_name="v1 EHR", client_id="c", extra_scopes=("patient/Binary.read",))
+    assert "patient/Binary.read" in settings.registration.scopes(["patient/Observation.read"])
+
+
+def test_every_row_has_a_unique_stable_id():
+    ids = [q.id for q in USCDI_PROFILE.queries]
+    assert len(ids) == len(set(ids)) and "documents" in ids and "summary-documents" in ids
+
+
+def test_an_override_replaces_only_its_row_and_keeps_its_other_fallbacks():
     settings = vendor_settings(
         vendor_name="Sandbox",
         client_id="c",
-        query_overrides={"Documents": "DocumentReference", "Summary Documents": "DocumentReference/$docref"},
+        query_overrides={"documents": "DocumentReference", "summary-documents": "DocumentReference/$docref"},
     )
-    assert query_of(settings, "Documents") == "DocumentReference"
-    summary = next(q for q in settings.fetch.queries if q.label == "Summary Documents")
-    assert summary.query == "DocumentReference/$docref" and summary.alternatives  # fallbacks kept
-    assert query_of(settings, "Labs") == query_of(vendor_settings(vendor_name="x", client_id="c"), "Labs")
-    assert settings.fetch.name == USCDI_PROFILE.name
+    assert row(settings, "documents").query == "DocumentReference"
+    summary = row(settings, "summary-documents")
+    # The override was one of the row's fallbacks: it is not tried a second time.
+    assert summary.routes == ("DocumentReference/$docref", "DocumentReference?type=http://loinc.org|34133-9")
+    assert row(settings, "labs") == next(q for q in USCDI_PROFILE.queries if q.id == "labs")
 
 
 def test_the_patient_instance_read_is_not_overridable():
-    labels = {q.label for q in overridable_rows()}
-    assert "Demographics" not in labels and {"Documents", "Labs", "Summary Documents"} <= labels
+    ids = {q.id for q in overridable_rows()}
+    assert "demographics" not in ids and {"documents", "labs", "summary-documents"} <= ids
 
 
 @pytest.mark.parametrize(
-    "query",
+    ("row_id", "query"),
     [
-        "DocumentReference",
-        "DocumentReference?category=clinical-note&_count=50",
-        "DocumentReference/$docref",
+        ("documents", "DocumentReference"),
+        ("documents", "DocumentReference?category=clinical-note&_count=50"),
+        ("documents", "DocumentReference/$docref"),
+        ("summary-documents", "DocumentReference?type=http://loinc.org|34133-9"),  # a system in a token
+        ("labs", "Observation?category=http://terminology.hl7.org/CodeSystem/observation-category|laboratory"),
     ],
 )
-def test_a_search_on_the_rows_own_resource_type_is_accepted(query):
-    check_query_override("Documents", query)
+def test_a_search_on_the_rows_own_resource_type_is_accepted(row_id, query):
+    check_query_override(row_id, query)
 
 
 @pytest.mark.parametrize(
-    ("label", "query", "message"),
+    ("row_id", "query", "message"),
     [
-        ("No Such Row", "DocumentReference", "Unknown query row"),
-        ("Demographics", "Patient", "Unknown query row"),  # instance read
-        ("Documents", "", "non-empty"),
-        ("Documents", "DocumentReference ", "no spaces"),
-        ("Documents", "DocumentReference?category=a b", "no spaces"),
-        ("Documents", "Observation", "must start with DocumentReference"),  # escapes the row's scope
-        ("Documents", "DocumentReferenceX", "must start with DocumentReference"),
-        ("Documents", "https://evil.example/DocumentReference", "relative to the FHIR base"),
-        ("Documents", "/DocumentReference", "relative to the FHIR base"),
-        ("Documents", "DocumentReference/../Observation", "relative to the FHIR base"),
-        ("Documents", "DocumentReference#x", "relative to the FHIR base"),
+        ("no-such-row", "DocumentReference", "Unknown query row"),
+        ("Documents", "DocumentReference", "Unknown query row"),  # a label, not an id
+        ("demographics", "Patient", "Unknown query row"),  # instance read
+        ("documents", "", "non-empty"),
+        ("documents", "DocumentReference ", "no spaces"),
+        ("documents", "DocumentReference?category=a b", "no spaces"),
+        ("documents", "DocumentReference#x", "no spaces or #"),
+        ("documents", "Observation", "must be DocumentReference"),  # escapes the row's scope
+        ("documents", "DocumentReferenceX", "must be DocumentReference"),
+        ("documents", "https://evil.example/DocumentReference", "must be DocumentReference"),
+        ("documents", "/DocumentReference", "must be DocumentReference"),
+        ("documents", "DocumentReference/../Observation", "must be DocumentReference"),
+        ("documents", "DocumentReference/%2e%2e/Observation?category=laboratory", "must be DocumentReference"),
+        ("documents", "DocumentReference/123", "must be DocumentReference"),
+        ("documents", "DocumentReference/$docref/x", "must be DocumentReference"),
+        ("documents", "DocumentReference?date=ge2020-01-01&date=le2020-12-31", "more than once"),
     ],
 )
-def test_a_search_that_could_leave_its_row_is_refused(label, query, message):
+def test_a_search_that_could_leave_its_row_or_be_sent_otherwise_is_refused(row_id, query, message):
     with pytest.raises(ValueError, match=message):
-        check_query_override(label, query)
+        check_query_override(row_id, query)
 
 
-def test_the_builder_refuses_a_bad_override_that_bypassed_the_host_check():
-    with pytest.raises(ValueError):
-        vendor_settings(vendor_name="x", client_id="c", query_overrides={"Documents": "Observation"})
+def test_the_builder_drops_an_override_it_refuses_and_pulls_the_rows_own_search(caplog):
+    with caplog.at_level(logging.WARNING):
+        settings = vendor_settings(
+            vendor_name="x",
+            client_id="c",
+            query_overrides={"documents": "Observation", "retired-row": "Goal", "labs": "Observation"},
+        )
+    assert row(settings, "documents") == next(q for q in USCDI_PROFILE.queries if q.id == "documents")
+    assert row(settings, "labs").query == "Observation"  # the good one still applies
+    assert "'documents'" in caplog.text and "'retired-row'" in caplog.text and "Observation" not in caplog.text

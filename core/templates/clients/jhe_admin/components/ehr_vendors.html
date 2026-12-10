@@ -56,8 +56,8 @@
           <td>{{scopeVersion}}</td>
           <td>
             <ul>
-            {{#each queryOverrides}}
-              <li>{{row}}</li>
+            {{#each queryOverrideLabels}}
+              <li>{{this}}</li>
             {{/each}}
             </ul>
           </td>
@@ -190,7 +190,8 @@
                   <div class="form-text">
                     Space-separated scopes requested in addition to
                     <code>openid fhirUser launch/patient</code>, for an EHR whose sign-in or records
-                    need more (Epic: <code>profile</code>; Oracle Health: <code>patient/Binary.read</code>). USCDI Patient Access only.
+                    need more (Epic: <code>profile</code>; Oracle Health: <code>patient/Binary.read</code>). Under v2
+                    SMART Scopes, <code>.read</code> is sent as <code>.rs</code>. USCDI Patient Access only.
                   </div>
                 </div>
                 <div class="mb-3">
@@ -218,8 +219,9 @@
                   <div class="form-text">
                     Replaces the search JHE runs for one kind of record, for an EHR that answers it differently (eg a
                     server whose documents carry no category: Documents <code>DocumentReference</code>). The search
-                    must start with the row's resource type and be relative to the FHIR base. A row left blank is
-                    dropped. USCDI Patient Access only.
+                    is the row's resource type, optionally followed by <code>/$operation</code>, then its parameters,
+                    each named once. A row's built-in fallback searches still run after the override. A row left
+                    blank is dropped. USCDI Patient Access only.
                   </div>
                 </div>
               </fieldset>
@@ -273,7 +275,7 @@
     <div class="d-flex gap-2">
       <select class="form-select form-select-sm ehrVendorQueryOverrideRow" aria-label="Query row" onchange="showEhrVendorQueryDefault(this)">
         {{#each options}}
-          <option value="{{label}}" data-default="{{query}}" {{#if selected}}selected{{/if}}>{{label}}</option>
+          <option value="{{id}}" data-default="{{query}}" {{#if selected}}selected{{/if}}>{{label}}</option>
         {{/each}}
       </select>
       <button type="button" class="btn btn-sm btn-outline-danger" aria-label="Remove override"

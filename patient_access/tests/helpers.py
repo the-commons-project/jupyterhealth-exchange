@@ -62,7 +62,7 @@ SELECTION = Selection(
 def source_settings(client_id: str = "client-1") -> SourceSettings:
     # The SMART sandbox's settings: its DocumentReferences carry no category.
     return vendor_settings(
-        vendor_name="Example Vendor", client_id=client_id, query_overrides={"Documents": "DocumentReference"}
+        vendor_name="Example Vendor", client_id=client_id, query_overrides={"documents": "DocumentReference"}
     )
 
 

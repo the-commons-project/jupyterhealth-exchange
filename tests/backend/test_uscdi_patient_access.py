@@ -123,7 +123,7 @@ def world(db, organization, patient):
         name="SMART Sandbox",
         ehr_client_id="client-1",
         supported_scopes="patient/Patient.read patient/Observation.read",
-        query_overrides=[{"row": "Documents", "query": "DocumentReference"}],
+        query_overrides=[{"row": "documents", "query": "DocumentReference"}],
     )
     brand = EhrBrand.objects.create(name="Example Health", vendor=vendor, fhir_base_url=ISS)
     location = EhrBrandLocation.objects.create(brand=brand, name="Example Clinic", address_text="1 Main St")
@@ -691,7 +691,7 @@ def test_the_directory_builds_settings_from_the_vendor_row(world):
     selection = directory.selection(str(world["location"].id))
     settings = directory.settings_for(selection.endpoint)
     assert settings.registration.client_id == "client-1"
-    assert next(q.query for q in settings.fetch.queries if q.label == "Documents") == "DocumentReference"
+    assert next(q.query for q in settings.fetch.queries if q.id == "documents") == "DocumentReference"
     EhrVendor.objects.update(ehr_client_id="")
     with pytest.raises(KeyError):
         directory.settings_for(selection.endpoint)
@@ -713,6 +713,19 @@ def test_the_directory_takes_the_sign_in_settings_from_the_vendor_row(world):
     assert JheOrmDirectory.type_choice("Some Other EHR") is TypeChoice.EHR
     assert JheOrmDirectory.type_choices() == {"Some Other EHR": TypeChoice.EHR}
     assert JheOrmDirectory.type_choice("No Such Row") is TypeChoice.HOST
+
+
+def test_a_stored_setting_that_no_longer_passes_never_stops_the_vendor(world, caplog):
+    """Written past the API's check (or by an older release): the row's own search and v1, logged."""
+    EhrVendor.objects.update(
+        scope_version="v9",
+        query_overrides=[{"row": "documents", "query": "Observation"}, {"row": "retired-row", "query": "Goal"}, "junk"],
+    )
+    directory = JheOrmDirectory()
+    with caplog.at_level("WARNING"):
+        settings = directory.settings_for(directory.selection(str(world["location"].id)).endpoint)
+    assert settings.fetch == USCDI_PROFILE and settings.registration.scope_version is ScopeVersion.V1
+    assert "unknown scope version" in caplog.text and "'documents'" in caplog.text
 
 
 def test_the_delivery_guard_refuses_after_consent_is_withdrawn(world, module_on, ehr):
@@ -803,7 +816,7 @@ def test_the_sandbox_seed_builds_vendor_brands_and_locations(db, monkeypatch):
     call_command("seed_patient_access_sandbox", stdout=io.StringIO())  # idempotent
     vendor = EhrVendor.objects.get(name="SMART Sandbox")
     assert vendor.ehr_client_id and EhrBrand.objects.filter(vendor=vendor).count() == 2
-    assert vendor.query_override_map() == {"Documents": "DocumentReference"}
+    assert vendor.query_override_map() == {"documents": "DocumentReference"}
     assert all(b.fhir_base_url.startswith("https://launch.smarthealthit.org/v/r4/sim/") for b in vendor.brands.all())
     assert EhrBrandLocation.objects.filter(brand__vendor=vendor).count() == 2
     assert not JheSetting.objects.filter(key__startswith="patient_access.").exists()

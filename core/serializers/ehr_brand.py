@@ -1,13 +1,15 @@
 from rest_framework import serializers
 
 from core.models import EhrBrand, EhrBrandLocation, EhrVendor
-from core.models.ehr_brand import query_override_errors
 
 
 class EhrVendorSettingsMixin:
-    """The checks EhrVendor.clean makes, which a ModelSerializer does not call."""
+    """The check on the USCDI Patient Access query overrides (imported here, not at import time, so
+    loading the serializers does not need the patient_access library)."""
 
     def validate_query_overrides(self, value):
+        from core.patient_access.vendor_rows import query_override_errors
+
         if errors := query_override_errors(value):
             raise serializers.ValidationError(errors)
         return value

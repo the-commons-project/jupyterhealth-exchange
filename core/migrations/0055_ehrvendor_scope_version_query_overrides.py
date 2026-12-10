@@ -1,14 +1,15 @@
 # Moves the last two per-vendor settings of USCDI Patient Access from the library's code registry onto
 # the EhrVendor row: the SMART scope version (v1 for every vendor until now) and replacement searches
-# for rows of the query table. The registry's one replacement was for the dev seed's "SMART Sandbox"
-# row (the SMART reference server leaves DocumentReference.category empty, so the clinical-note
-# filter hid every note); that row gets it here, unless an operator already set overrides on it. The
-# reverse removes the fields.
+# for rows of the query table, keyed by the row's id. The registry's one replacement was for the dev
+# seed's "SMART Sandbox" row (the SMART reference server leaves DocumentReference.category empty, so
+# the clinical-note filter hid every note); a row of that name gets it here, unless an operator
+# already set overrides on it, and a new one from EhrVendor.DEFAULTS_BY_NAME. The reverse removes the
+# fields.
 
 from django.db import migrations, models
 
 SMART_SANDBOX = "SMART Sandbox"  # seed_patient_access_sandbox's vendor row
-SMART_SANDBOX_OVERRIDES = [{"row": "Documents", "query": "DocumentReference"}]
+SMART_SANDBOX_OVERRIDES = [{"row": "documents", "query": "DocumentReference"}]
 
 
 def set_smart_sandbox_overrides(apps, schema_editor):
@@ -29,7 +30,7 @@ class Migration(migrations.Migration):
                 blank=True,
                 default=list,
                 help_text="Replacement searches for rows of the query table, for an EHR that answers a row "
-                'differently: a list of {"row": <row label>, "query": <search relative to the FHIR base>}.',
+                'differently: a list of {"row": <row id>, "query": <search relative to the FHIR base>}.',
             ),
         ),
         migrations.AddField(

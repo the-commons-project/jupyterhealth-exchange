@@ -14,10 +14,11 @@ nothing else.
 from __future__ import annotations
 
 from core.models import EhrBrandLocation, EhrVendor
+from core.patient_access.vendor_rows import scope_version_of
 from patient_access.core.models import Brand, Endpoint, Facility, Selection
 from patient_access.core.source_settings import SourceSettings
 from patient_access.core.vendors import vendor_settings
-from patient_access.core.vocab import ScopeVersion, TypeChoice
+from patient_access.core.vocab import TypeChoice
 
 
 def selection_for(loc: EhrBrandLocation) -> Selection:
@@ -61,7 +62,7 @@ class JheOrmDirectory:
             client_id=row.ehr_client_id,
             extra_scopes=tuple(row.extra_scopes.split()),
             type_choice=_type_choice(row),
-            scope_version=ScopeVersion(row.scope_version),
+            scope_version=scope_version_of(endpoint.vendor, row.scope_version),
             query_overrides=row.query_override_map(),
         )
 
