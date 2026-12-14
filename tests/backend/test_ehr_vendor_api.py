@@ -148,7 +148,7 @@ def test_an_unknown_scope_version_is_refused(superuser_client, vendor):
 def test_the_django_admin_form_refuses_a_bad_override(vendor):
     from core.admin import EhrVendorAdminForm
 
-    data = {"name": vendor.name, "scope_version": "v1", "extra_scopes": ""}
+    data = {"name": vendor.name, "scope_version": "v1", "extra_scopes": "", "client_type": "public"}
     bad = EhrVendorAdminForm(
         {**data, "query_overrides": '[{"row": "documents", "query": "Observation"}]'}, instance=vendor
     )
