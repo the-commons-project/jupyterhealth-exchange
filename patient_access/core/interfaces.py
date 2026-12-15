@@ -16,14 +16,17 @@ in-memory implementations in `patient_access.testing.memory` are the reference b
 from __future__ import annotations
 
 from collections.abc import Iterable, Iterator
-from datetime import timedelta
+from datetime import datetime, timedelta
 from typing import Protocol
+
+from pydantic import SecretStr
 
 from .lease import Lease
 from .models import (
     A,
     AuthAttempt,
     BlobMeta,
+    Connection,
     Endpoint,
     Job,
     JobId,
@@ -116,6 +119,64 @@ class JobStore(Protocol[A]):
 
     def live_spool_refs(self) -> frozenset[str]:
         """Spool refs of jobs that are not terminal: the spools the sweep must keep."""
+        ...
+
+
+class ConnectionStore(Protocol[A]):
+    """Refresh tokens and what they are for, from the callback until the EHR refuses the token,
+    the participant withdraws, or a newer connection replaces it. Implementations encrypt the
+    token at rest. Every write is a targeted, conditional update rather than a whole-record save,
+    so a worker renewing a token can never undo a withdrawal written at the same moment."""
+
+    def create(self, connection: Connection[A]) -> Connection[A]:
+        """Persist a new connection and return it with its id assigned. Any other usable
+        connection of the same participant to the same endpoint is ended (replaced: its token is
+        dropped, not revoked, since the EHR may tie it to the same grant)."""
+        ...
+
+    def get(self, connection_id: str) -> Connection[A]:
+        """Raises KeyError."""
+        ...
+
+    def renewed(self, connection_id: str, refresh_token: SecretStr | None, now: datetime) -> None:
+        """Record a refresh: a rotated token replaces the old one; None keeps the old one. Only
+        while the connection is active."""
+        ...
+
+    def end(self, connection_id: str, reason: str, revoke: bool, now: datetime) -> None:
+        """Stop using the connection. With `revoke` and a token held, it waits as ENDING for the
+        sweep to revoke the token at the EHR; otherwise the token is dropped at once (ENDED)."""
+        ...
+
+    def active_for(self, ref: str) -> list[Connection[A]]:
+        """A participant's usable connections: for the host to check each against its consent."""
+        ...
+
+    def end_for_participant(self, ref: str, reason: str, now: datetime) -> int:
+        """`end(..., revoke=True)` for every usable connection of a participant. Returns how many."""
+        ...
+
+    def schedule_retry(self, connection_id: str, job_id: JobId, at: datetime, max_retries: int) -> int | None:
+        """Ask for a repeat pull at `at` after `job_id` failed, if the connection is usable and
+        fewer than `max_retries` have been started since the last success. Returns the retry's
+        number (1-based), or None when none was scheduled."""
+        ...
+
+    def succeeded(self, connection_id: str, job_id: JobId) -> None:
+        """A pull on the connection delivered: the retry count starts again."""
+        ...
+
+    def claim_due(self, now: datetime) -> Connection[A] | None:
+        """Take one usable connection whose repeat pull is due, clearing the due time in the same
+        step so no other sweep takes it. None when there is none."""
+        ...
+
+    def ending(self) -> list[Connection[A]]:
+        """Connections waiting for their token to be revoked."""
+        ...
+
+    def revoked(self, connection_id: str, now: datetime) -> None:
+        """The token was revoked (or cannot be): drop it, ENDED."""
         ...
 
 

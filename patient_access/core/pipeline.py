@@ -27,6 +27,7 @@ import requests
 from pydantic import SecretStr, ValidationError
 
 from .client import FhirClient, UrlPolicy
+from .connections import Connections
 from .documents.run import fetch_documents
 from .interfaces import Directory, JobStore, ObjectSink, Spool, SpoolHandle
 from .lease import Lease, LeaseLost
@@ -85,6 +86,7 @@ class Deps(Generic[A]):
     http: requests.Session | None = None  # None: one per fetch, with the profile's retries
     max_attempts: int = 3
     url_policy: UrlPolicy = UrlPolicy()
+    connections: Connections[A] | None = None  # None: tokens are not renewed and failed pulls not repeated
 
 
 def run_job(lease: Lease, deps: Deps[A]) -> Job[A]:
@@ -111,6 +113,8 @@ def run_job(lease: Lease, deps: Deps[A]) -> Job[A]:
     try:
         if job.runs > 1 and not _spool_intact(job, handle, deps, lease, log):
             return job
+        if job.retry_of is not None and job.status is JobStatus.QUEUED and not _still_consented(job, deps, lease):
+            return job
         if job.status in (JobStatus.QUEUED, JobStatus.FETCHING):
             _fetch(job, handle, settings, deps, lease)
         lease.check()
@@ -134,7 +138,7 @@ def _spool_intact(job: Job[A], handle: SpoolHandle, deps: Deps[A], lease: Lease,
     lost_blobs = frozenset(r.blob_id for r in job.documents.stored if r.blob_id not in held.blobs)
     if not lost and not lost_blobs:
         return True
-    if job.token_live(deps.clock()):
+    if _token(job, deps, lease) is not None:
         log.warning("spool lost for %d types and %d documents; refetching", len(lost), len(lost_blobs))
         job.status = JobStatus.FETCHING
         for o in job.outcomes:
@@ -158,10 +162,45 @@ def _spool_intact(job: Job[A], handle: SpoolHandle, deps: Deps[A], lease: Lease,
     return False
 
 
+def _still_consented(job: Job[A], deps: Deps[A], lease: Lease) -> bool:
+    """A repeat pull asks the host's guard before it touches the EHR, not only before delivery:
+    a participant who withdrew since the failed pull is not fetched at all."""
+    try:
+        deps.delivery_guard(job)
+    except DeliveryRefused as e:
+        _fail_terminal(job, deps, lease, str(e), FailureKind.CONSENT_WITHDRAWN)
+        return False
+    except LeaseLost:
+        raise
+    except Exception as e:  # noqa: BLE001 - undecided: the guard runs again before delivery
+        log_failure(job_log(job, Phase.RUN), "consent check before a repeat pull failed", e)
+    return True
+
+
+def _renew(job: Job[A], deps: Deps[A], lease: Lease) -> SecretStr | None:
+    """A new access token from the job's connection, saved on the job. None without one."""
+    if deps.connections is None or job.connection_id is None:
+        return None
+    renewed = deps.connections.renew(job.connection_id)
+    if renewed is None:
+        return None
+    job.credentials.ehr_access_token, job.token_expires_at = renewed.access_token, renewed.expires_at
+    deps.jobs.save(job, lease)
+    job_log(job, Phase.FETCH).info("access token renewed")
+    return renewed.access_token
+
+
+def _token(job: Job[A], deps: Deps[A], lease: Lease) -> SecretStr | None:
+    """The job's access token while it lives, else a renewed one, else None."""
+    if job.token_live(deps.clock()):
+        return job.credentials.ehr_access_token
+    return _renew(job, deps, lease)
+
+
 def _fetch(job: Job[A], handle: SpoolHandle, settings: PatientAccessSettings, deps: Deps[A], lease: Lease) -> None:
     log = job_log(job, Phase.FETCH)
-    token = job.credentials.ehr_access_token
-    if token is None or not job.token_live(deps.clock()):
+    token = _token(job, deps, lease)
+    if token is None:
         _fail_terminal(job, deps, lease, AUTHORIZATION_ENDED, FailureKind.RECONNECT)
         return
     try:
@@ -173,6 +212,7 @@ def _fetch(job: Job[A], handle: SpoolHandle, settings: PatientAccessSettings, de
             lease,
             f"{job.source.brand_name} is not available for connection any more.",
             FailureKind.CONTACT_STUDY,
+            retry=False,
         )
         return
     job.status = JobStatus.FETCHING
@@ -186,6 +226,7 @@ def _fetch(job: Job[A], handle: SpoolHandle, settings: PatientAccessSettings, de
         deps.http,
         lease,
         deps.url_policy,
+        renew=(lambda: _renewed_pair(job, deps, lease)) if deps.connections and job.connection_id else None,
     )
     save = lambda: deps.jobs.save(job, lease)  # noqa: E731 - a closure over the job, passed down
     try:
@@ -215,6 +256,11 @@ def _fetch(job: Job[A], handle: SpoolHandle, settings: PatientAccessSettings, de
     job.status = JobStatus.FETCHED
     deps.jobs.save(job, lease)
     log.info("fetched %d resources in %d requests", sum(o.count for o in job.outcomes), client.requests)
+
+
+def _renewed_pair(job: Job[A], deps: Deps[A], lease: Lease) -> tuple[SecretStr, datetime] | None:
+    token = _renew(job, deps, lease)
+    return (token, job.token_expires_at) if token is not None and job.token_expires_at is not None else None
 
 
 class _Progress:
@@ -282,6 +328,8 @@ def _deliver(job: Job[A], handle: SpoolHandle, settings: PatientAccessSettings, 
     job.status = JobStatus.DONE
     log.info("delivered %d bytes in %d parts", receipt.bytes, receipt.parts)
     _finish(job, deps, lease)
+    if deps.connections is not None:
+        deps.connections.after_success(job)
 
 
 def _verify_documents(job: Job[A], handle: SpoolHandle, log: JobLog) -> None:
@@ -324,7 +372,14 @@ def _delivery_failed(job: Job[A], deps: Deps[A], lease: Lease, log: JobLog, e: E
         deps.jobs.save(job, lease)
 
 
-def _fail_terminal(job: Job[A], deps: Deps[A], lease: Lease, reason: str, kind: FailureKind) -> None:
+def _fail_terminal(
+    job: Job[A], deps: Deps[A], lease: Lease, reason: str, kind: FailureKind, retry: bool = True
+) -> None:
+    """End the job. With a connection, a failure a repeat pull may fix schedules one (the
+    patient is then told it will be tried again: RETRY_LATER); `retry=False` when it cannot."""
+    lease.check()  # a worker that lost the lease must not schedule a retry for the new owner's job
+    if deps.connections is not None and deps.connections.after_failure(job, kind, retry):
+        reason, kind = f"{reason} (a repeat pull is scheduled)", FailureKind.RETRY_LATER
     job.status, job.failure, job.failure_kind = JobStatus.FAILED_TERMINAL, reason, kind
     job_log(job, Phase.END).warning("failed (%s): %s", kind.value, sanitised(reason, 120))
     _finish(job, deps, lease)

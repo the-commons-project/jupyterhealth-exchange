@@ -139,6 +139,16 @@ class TokenResponse(Value):
     expires_at: datetime
     scopes_granted: tuple[str, ...]
     patient: str
+    refresh_token: SecretStr | None = None  # when the EHR issued one (offline access)
+
+
+class RenewedToken(Value):
+    """A refresh grant's answer. `refresh_token` is set when the EHR rotated it (Epic may; Oracle
+    Health does not), and the old one is then spent."""
+
+    access_token: SecretStr
+    expires_at: datetime
+    refresh_token: SecretStr | None = None
 
 
 # --- the job ---------------------------------------------------------------------------------
@@ -436,6 +446,8 @@ class Job(Record, Generic[A]):
     documents: DocumentOutcome = Field(default_factory=DocumentOutcome)
     delivery: Delivery = Field(default_factory=Delivery)
     spool_ref: str | None = None
+    connection_id: str | None = None  # the stored authorization that can renew the token, if any
+    retry_of: JobId | None = None  # a repeat pull, started by the sweep after this job failed
     failure: str | None = None  # what went wrong, for the operator (the host words it for patients)
     failure_kind: FailureKind | None = None
     runs: int = 0  # how many times a worker has picked the job up
@@ -447,6 +459,41 @@ class Job(Record, Generic[A]):
         return self.credentials.ehr_access_token is not None and (
             self.token_expires_at is None or self.token_expires_at > now
         )
+
+
+# --- connections ---------------------------------------------------------------------------
+
+
+class ConnectionStatus(StrEnum):
+    ACTIVE = "active"  # holds a refresh token that may still work
+    ENDING = "ending"  # ended; the token is kept only until the sweep has revoked it at the EHR
+    ENDED = "ended"  # no token any more
+
+
+class Connection(Record, Generic[A]):
+    """An authorization that outlives one access token: the refresh token the EHR issued at the
+    callback, kept (encrypted, excluded from dumps) so a pull can renew its access token, and a
+    pull that failed can be run again without the patient. Never scheduled otherwise: a repeat
+    pull happens only after a failed one. Kept until the EHR refuses the token, the participant
+    withdraws, or a newer connection to the same endpoint replaces it."""
+
+    id: str
+    participant: Participant[A]
+    source: Source
+    status: ConnectionStatus = ConnectionStatus.ACTIVE
+    refresh_token: SecretStr | None = Field(default=None, exclude=True)
+    revoke: bool = False  # ENDING: whether the token is to be revoked at the EHR, or only dropped
+    ended_reason: str | None = None
+    retries: int = 0  # repeat pulls started since the last one that succeeded
+    next_retry_at: datetime | None = None  # a repeat pull is due then
+    last_job_id: JobId | None = None
+    created_at: datetime
+    updated_at: datetime | None = None
+    ended_at: datetime | None = None
+
+    @property
+    def usable(self) -> bool:
+        return self.status is ConnectionStatus.ACTIVE and self.refresh_token is not None
 
 
 # --- spool -----------------------------------------------------------------------------------

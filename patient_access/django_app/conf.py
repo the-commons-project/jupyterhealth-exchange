@@ -59,6 +59,7 @@ class ModuleConfig(BaseModel):
     directory: str
     settings_provider: str
     delivery_guard: str
+    signing_keys: str | None = None  # a callable returning the host's SigningKeys; None: public clients only
     s3_client_factory: str = "patient_access.destinations.s3.boto3_client"
     part_size: int = Field(default=DEFAULT_PART, ge=MIN_PART)
     http_debug_logging: bool = False

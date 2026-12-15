@@ -113,8 +113,8 @@ def search_url(
         return f"{base}/{path}/{patient}", {}
     params = dict(parse_qsl(query, keep_blank_values=True))
     params["patient"] = patient
-    if page_size and not path.rpartition("/")[2].startswith("$"):  # _count is a search parameter
-        params["_count"] = str(page_size)
+    if page_size and "_count" not in params and not path.rpartition("/")[2].startswith("$"):
+        params["_count"] = str(page_size)  # _count is a search parameter; a row's own wins
     return f"{base}/{path}", params
 
 
@@ -285,12 +285,20 @@ def _pull_route(
     url: str | None
     params: dict[str, str] | None
     url, params = search_url(client.base, spec, patient, client.profile.page_size, route)
+    _, own = search_url(client.base, spec, patient, None, route)
+    unpaged = params if params != own else None  # the same search without the _count we added
     started = time.monotonic()
     while url:
         if outcome.pages >= client.profile.page_cap:
             outcome.capped = True
             break
         r = client.get(url, params)
+        if r.status_code == 400 and unpaged is not None:
+            # A server that does not take _count on this search: ask again as the row wrote it.
+            r.close()
+            state.notes.append("the server refused a page size; asked without one")
+            r = client.get(url, own)
+        unpaged = None
         params = None  # `next` links carry their own query
         if r.status_code != 200:
             outcome.status, outcome.error = OutcomeStatus.ERROR, error_text(r)

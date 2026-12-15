@@ -17,8 +17,8 @@ from patient_access.core.models import JobStatus
 from patient_access.core.vocab import FailureKind
 from patient_access.django_app.conf import ConfigError, parse
 from patient_access.django_app.crypto import Crypto
-from patient_access.django_app.models import AuthAttemptRecord, JobRecord
-from patient_access.django_app.stores import OrmAuthAttemptStore, OrmJobStore
+from patient_access.django_app.models import AuthAttemptRecord, ConnectionRecord, JobRecord
+from patient_access.django_app.stores import OrmAuthAttemptStore, OrmConnectionStore, OrmJobStore
 from patient_access.django_app.wiring import NotConfigured, build_module, get_module
 
 from .helpers import TEST_KEY, HostAttrs, LaunchAttrs, attempt, job, module_config, participant
@@ -55,6 +55,80 @@ def test_an_attempt_is_single_use_and_expires(crypto):
         store.consume("s2")
     store.create(attempt(state="s3", expires_at=timezone.now() - timedelta(days=2)))
     assert store.sweep(timedelta(days=1)) == 1
+
+
+# --- connections ---------------------------------------------------------------------------
+
+
+def connection(refresh="rt-1", **overrides):
+    from pydantic import SecretStr
+
+    from patient_access.core.models import Connection, Source
+
+    from .helpers import token
+
+    return Connection[HostAttrs](
+        id="",
+        participant=participant(),
+        source=Source.of(attempt(), token()),
+        refresh_token=SecretStr(refresh) if refresh else None,
+        created_at=timezone.now(),
+        **overrides,
+    )
+
+
+def test_a_connection_round_trips_with_its_refresh_token_encrypted(crypto):
+    from pydantic import SecretStr
+
+    store = OrmConnectionStore(HostAttrs, crypto)
+    conn = store.create(connection())
+    row = ConnectionRecord.objects.get(id=conn.id)
+    assert "rt-1" not in row.refresh_token_enc and "rt-1" not in str(row.body)
+    assert store.get(conn.id).refresh_token.get_secret_value() == "rt-1"
+    store.renewed(conn.id, None, timezone.now())  # not rotated: kept
+    assert store.get(conn.id).refresh_token.get_secret_value() == "rt-1"
+    store.renewed(conn.id, SecretStr("rt-2"), timezone.now())
+    assert store.get(conn.id).refresh_token.get_secret_value() == "rt-2"
+    assert [c.id for c in store.active_for(participant().ref)] == [conn.id]
+
+
+def test_a_new_connection_replaces_the_old_one_without_revoking_it(crypto):
+    store = OrmConnectionStore(HostAttrs, crypto)
+    old, new = store.create(connection("rt-1")), store.create(connection("rt-2"))
+    gone = store.get(old.id)
+    assert gone.status.value == "ended" and gone.refresh_token is None and not gone.revoke
+    assert store.get(new.id).usable and store.ending() == []
+
+
+def test_retries_are_scheduled_claimed_once_and_capped(crypto):
+    store = OrmConnectionStore(HostAttrs, crypto)
+    conn = store.create(connection())
+    now = timezone.now()
+    assert store.schedule_retry(conn.id, "job-1", now - timedelta(seconds=1), 2) == 1
+    assert store.claim_due(now).id == conn.id and store.claim_due(now) is None
+    assert store.schedule_retry(conn.id, "job-2", now, 2) == 2
+    assert store.schedule_retry(conn.id, "job-3", now, 2) is None
+    store.succeeded(conn.id, "job-4")
+    back = store.get(conn.id)
+    assert back.retries == 0 and back.next_retry_at is None and back.last_job_id == "job-4"
+
+
+def test_ending_a_connection_stops_it_at_once_and_leaves_the_token_for_revocation(crypto):
+    store = OrmConnectionStore(HostAttrs, crypto)
+    conn = store.create(connection())
+    store.schedule_retry(conn.id, "job-1", timezone.now(), 3)
+    assert store.end_for_participant(participant().ref, "consent withdrawn", timezone.now()) == 1
+    ending = store.get(conn.id)
+    assert ending.status.value == "ending" and not ending.usable and ending.next_retry_at is None
+    assert store.claim_due(timezone.now()) is None and store.schedule_retry(conn.id, "j", timezone.now(), 3) is None
+    assert [c.id for c in store.ending()] == [conn.id]
+    store.revoked(conn.id, timezone.now())
+    assert (
+        store.get(conn.id).status.value == "ended" and ConnectionRecord.objects.get(id=conn.id).refresh_token_enc == ""
+    )
+    unrevokable = store.create(connection())
+    store.end(unrevokable.id, "refused", revoke=False, now=timezone.now())
+    assert store.get(unrevokable.id).status.value == "ended"
 
 
 # --- jobs ----------------------------------------------------------------------------------

@@ -19,7 +19,8 @@ from django.utils.module_loading import import_string
 from pydantic import BaseModel
 
 from patient_access.core.client import UrlPolicy, resolve_host
-from patient_access.core.credentials import PUBLIC_ONLY, Keyring
+from patient_access.core.connections import Connections
+from patient_access.core.credentials import PUBLIC_ONLY, Keyring, NoSecrets, SigningKeys
 from patient_access.core.http import session as http_session
 from patient_access.core.interfaces import Directory, JobDispatcher
 from patient_access.core.models import JobId
@@ -32,7 +33,7 @@ from patient_access.spool.local_disk import LocalDiskSpool
 
 from .conf import ConfigError, DispatcherKind, ModuleConfig
 from .crypto import Crypto
-from .stores import OrmAuthAttemptStore, OrmJobStore
+from .stores import OrmAuthAttemptStore, OrmConnectionStore, OrmJobStore
 
 
 class NotConfigured(Exception):
@@ -75,6 +76,7 @@ class Module:
     directory: Directory
     attempts: OrmAuthAttemptStore[BaseModel]
     jobs: OrmJobStore[BaseModel]
+    connections: Connections[BaseModel]
     spool: LocalDiskSpool
     keyring: Keyring
     deps: Deps[BaseModel]
@@ -113,8 +115,22 @@ def build_module(config: ModuleConfig, clock: Callable[[], datetime] = utcnow) -
     settings_provider = cast(SettingsProvider, _callable(config.settings_provider, "SETTINGS_PROVIDER"))
     delivery_guard = cast("DeliveryGuard[BaseModel]", _callable(config.delivery_guard, "DELIVERY_GUARD"))
     client_factory = cast(ClientFactory, _callable(config.s3_client_factory, "S3_CLIENT_FACTORY"))
+    keyring = (
+        Keyring(cast(SigningKeys, _callable(config.signing_keys, "SIGNING_KEYS")()), NoSecrets())
+        if config.signing_keys
+        else PUBLIC_ONLY
+    )
     jobs = OrmJobStore(job_attrs, crypto)
     spool = LocalDiskSpool(config.spool_dir)
+    http = http_session()
+    connections = Connections[BaseModel](
+        store=OrmConnectionStore(job_attrs, crypto),
+        directory=directory,
+        keyring=keyring,
+        http=http,
+        clock=clock,
+        allow_http=config.allow_http,
+    )
     deps = Deps[BaseModel](
         jobs=jobs,
         spool=spool,
@@ -126,6 +142,7 @@ def build_module(config: ModuleConfig, clock: Callable[[], datetime] = utcnow) -
         clock=clock,
         max_attempts=config.max_attempts,
         url_policy=UrlPolicy(allow_http=config.allow_http, resolver=resolve_host),
+        connections=connections,
     )
     runner = JobRunner(
         jobs,
@@ -145,12 +162,13 @@ def build_module(config: ModuleConfig, clock: Callable[[], datetime] = utcnow) -
         directory=directory,
         attempts=OrmAuthAttemptStore(launch_attrs, crypto),
         jobs=jobs,
+        connections=connections,
         spool=spool,
-        keyring=PUBLIC_ONLY,  # public clients only in this build
+        keyring=keyring,
         deps=deps,
         runner=runner,
         dispatcher=OnCommitDispatcher(inner),
-        http=http_session(),
+        http=http,
         clock=clock,
     )
 

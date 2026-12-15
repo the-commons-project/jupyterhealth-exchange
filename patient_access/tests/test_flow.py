@@ -417,7 +417,9 @@ def test_the_token_request_authenticates_the_way_the_launch_chose(method):
     )
     registration = source_settings().registration.model_copy(update={"methods": (chosen,)})
     attempt = consumed_attempt(Clock()).model_copy(update={"auth_method": chosen.method, "key_id": chosen.kid})
-    fields, basic = _client_auth(attempt, registration, Keyring(Keys(), Secrets()))
+    fields, basic = _client_auth(
+        attempt.auth_method, attempt.key_id, attempt.token_endpoint, registration, Keyring(Keys(), Secrets())
+    )
     expected = {
         "public": ({"client_id": "client-1"}, None),
         "client_secret_basic": ({}, ("client-1", "the-secret")),

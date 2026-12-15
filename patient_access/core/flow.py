@@ -30,6 +30,7 @@ from typing import TypeVar
 import requests
 from pydantic import BaseModel, SecretStr
 
+from .connections import Connections
 from .credentials import Keyring
 from .interfaces import AuthAttemptStore, Directory, JobDispatcher, JobStore
 from .log import log
@@ -171,8 +172,11 @@ def create_job(
     jobs: JobStore[JA],
     dispatcher: JobDispatcher,
     clock: Callable[[], datetime],
+    connections: Connections[JA] | None = None,
 ) -> Job[JA]:
-    """The job row, with the EHR token encrypted at rest by the store, and its dispatch."""
+    """The job row, with the EHR token encrypted at rest by the store, and its dispatch. A
+    refresh token, when the EHR issued one, is kept as the job's connection (with `connections`;
+    without, it is dropped)."""
     try:
         settings = directory.settings_for(attempt.selection.endpoint)
     except KeyError:
@@ -186,6 +190,7 @@ def create_job(
             source=Source.of(attempt, token),
             credentials=Credentials(ehr_access_token=token.access_token),
             token_expires_at=token.expires_at,
+            connection_id=connections.open(attempt, token, participant) if connections is not None else None,
             outcomes=plan_outcomes(settings, attempt.scopes, token.scopes_granted),
             created_at=clock(),
         )

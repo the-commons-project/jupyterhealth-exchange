@@ -6,9 +6,10 @@ A registration lists `AuthMethod`s in preference order; each names what it needs
 method and kid used; the material never leaves the plugs, and `sign` returns a token so a KMS
 implementation never exports the key.
 
-The partner build registers public clients only and wires `PUBLIC_ONLY`. The confidential
-methods and the plugs are kept so adding a key later is configuration, not code (full-build
-backlog row 5).
+A host that names no signing keys gets `PUBLIC_ONLY`. JHE names its EhrClientKey rows
+(`core/patient_access/signing_keys.py`), so a vendor set to a confidential client on the EHRs
+admin page signs `private_key_jwt` assertions with the keys whose private half JHE holds. Client
+secrets are not wired (`NoSecrets`).
 """
 
 from __future__ import annotations

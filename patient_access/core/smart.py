@@ -26,7 +26,7 @@ import requests
 from pydantic import SecretStr
 
 from .credentials import AuthMethod, AuthMethodName, CredentialError, Keyring
-from .models import A, AuthAttempt, JsonObject, TokenResponse, Value
+from .models import A, AuthAttempt, JsonObject, RenewedToken, Source, TokenResponse, Value
 from .source_settings import ClientRegistration
 
 log = logging.getLogger(__name__)
@@ -34,7 +34,7 @@ log = logging.getLogger(__name__)
 ATTEMPT_TTL = timedelta(minutes=10)
 ASSERTION_TTL_SECONDS = 300  # SMART: a client assertion's exp is at most 5 minutes out
 DISCOVERY_TTL_SECONDS = 24 * 3600
-DEFAULT_TIMEOUT = 30.0
+DEFAULT_TIMEOUT = 300.0  # 10x for slow EHRs; temporary, until timeouts are set per vendor
 
 
 class SmartError(Exception):
@@ -48,6 +48,7 @@ class SmartConfiguration(Value):
     code_challenge_methods: frozenset[str] = frozenset()
     auth_methods: frozenset[str] = frozenset()
     signing_algs: frozenset[str] = frozenset()
+    revocation_endpoint: str | None = None
 
     @property
     def pkce_s256(self) -> bool:
@@ -77,7 +78,16 @@ class SmartConfiguration(Value):
             code_challenge_methods=strings("code_challenge_methods_supported"),
             auth_methods=strings("token_endpoint_auth_methods_supported"),
             signing_algs=strings("token_endpoint_auth_signing_alg_values_supported"),
+            revocation_endpoint=_https_or_none(raw.get("revocation_endpoint"), allow_http),
         )
+
+
+def _https_or_none(url: object, allow_http: bool) -> str | None:
+    """An optional endpoint: kept when it is an absolute https URL (http in development), else
+    left out rather than failing discovery."""
+    parts = urlsplit(url) if isinstance(url, str) else None
+    schemes = ("https", "http") if allow_http else ("https",)
+    return str(url) if parts is not None and parts.scheme in schemes and parts.netloc else None
 
 
 _cache: dict[str, tuple[float, SmartConfiguration]] = {}
@@ -167,20 +177,27 @@ def assertion_claims(client_id: str, token_endpoint: str, now: int) -> dict[str,
     }
 
 
-def _recorded_method(attempt: AuthAttempt[A], registration: ClientRegistration, keyring: Keyring) -> AuthMethod:
+def _recorded_method(
+    method: AuthMethodName, key_id: str | None, registration: ClientRegistration, keyring: Keyring
+) -> AuthMethod:
     """The method chosen at launch, as the registration now describes it."""
     for m in registration.methods:
-        if m.method == attempt.auth_method and m.kid == attempt.key_id:
+        if m.method == method and m.kid == key_id:
             return m
     log.warning("vendor %s: launch method no longer configured; choosing again", registration.vendor)
     return keyring.choose(registration.methods)
 
 
 def _client_auth(
-    attempt: AuthAttempt[A], registration: ClientRegistration, keyring: Keyring
+    method_name: AuthMethodName,
+    key_id: str | None,
+    token_endpoint: str,
+    registration: ClientRegistration,
+    keyring: Keyring,
 ) -> tuple[dict[str, str], tuple[str, str] | None]:
-    """The form fields and basic-auth pair that authenticate this client."""
-    method = _recorded_method(attempt, registration, keyring)
+    """The form fields and basic-auth pair that authenticate this client. Raises CredentialError
+    when the deployment lacks the material."""
+    method = _recorded_method(method_name, key_id, registration, keyring)
     match method.method:
         case AuthMethodName.PUBLIC:
             return {"client_id": registration.client_id}, None
@@ -192,11 +209,45 @@ def _client_auth(
                 "client_secret": keyring.secrets.get(method.secret or ""),
             }, None
         case AuthMethodName.PRIVATE_KEY_JWT:
-            claims = assertion_claims(registration.client_id, attempt.token_endpoint, int(time.time()))
+            claims = assertion_claims(registration.client_id, token_endpoint, int(time.time()))
             return {
                 "client_assertion_type": "urn:ietf:params:oauth:client-assertion-type:jwt-bearer",
                 "client_assertion": keyring.keys.sign(method.kid or "", claims, method.alg),
             }, None
+
+
+def _token_request(
+    url: str, data: dict[str, str], auth: tuple[str, str] | None, http: requests.Session, timeout: float
+) -> requests.Response:
+    try:
+        return http.post(url, data=data, auth=auth, headers={"Accept": "application/json"}, timeout=timeout)
+    except requests.RequestException as e:
+        raise SmartError(f"The organization's sign-in service did not respond ({type(e).__name__}).") from e
+
+
+def _json_object(r: requests.Response) -> dict[str, object]:
+    try:
+        body = r.json()
+    except ValueError:
+        raise SmartError("The organization's sign-in service sent an unreadable answer.") from None
+    if not isinstance(body, dict):
+        raise SmartError("The organization's sign-in service sent an unreadable answer.")
+    return body
+
+
+def _bearer(body: dict[str, object]) -> str:
+    access_token = body.get("access_token")
+    if not isinstance(access_token, str) or not access_token:
+        raise SmartError("The organization did not return patient access.")
+    token_type = body.get("token_type")
+    if not isinstance(token_type, str) or token_type.lower() != "bearer":
+        raise SmartError("The organization returned a kind of access this service cannot use.")
+    return access_token
+
+
+def _refresh_token(body: dict[str, object]) -> SecretStr | None:
+    value = body.get("refresh_token")
+    return SecretStr(value) if isinstance(value, str) and value else None
 
 
 def exchange(
@@ -216,44 +267,107 @@ def exchange(
         "code_verifier": attempt.code_verifier.get_secret_value(),
     }
     try:
-        fields, auth = _client_auth(attempt, registration, keyring)
+        fields, auth = _client_auth(attempt.auth_method, attempt.key_id, attempt.token_endpoint, registration, keyring)
     except CredentialError as e:
         log.error("vendor %s: %s", registration.vendor, e)
         raise SmartError("This service is not set up to connect to this organization yet.") from e
-    try:
-        r = http.post(
-            attempt.token_endpoint,
-            data={**data, **fields},
-            auth=auth,
-            headers={"Accept": "application/json"},
-            timeout=timeout,
-        )
-    except requests.RequestException as e:
-        raise SmartError(f"The organization's sign-in service did not respond ({type(e).__name__}).") from e
+    r = _token_request(attempt.token_endpoint, {**data, **fields}, auth, http, timeout)
     if r.status_code != 200:
         raise SmartError(f"The organization refused the sign-in ({r.status_code}).")
-    try:
-        body = r.json()
-    except ValueError:
-        raise SmartError("The organization's sign-in service sent an unreadable answer.") from None
-    if not isinstance(body, dict):
-        raise SmartError("The organization's sign-in service sent an unreadable answer.")
-    access_token, patient = body.get("access_token"), body.get("patient")
-    if not isinstance(access_token, str) or not access_token or not isinstance(patient, str) or not patient:
+    body = _json_object(r)
+    access_token = _bearer(body)
+    patient = body.get("patient")
+    if not isinstance(patient, str) or not patient:
         raise SmartError("The organization did not return patient access.")
-    token_type = body.get("token_type")
-    if not isinstance(token_type, str) or token_type.lower() != "bearer":
-        raise SmartError("The organization returned a kind of access this service cannot use.")
     scope = body.get("scope")
     granted = tuple((scope if isinstance(scope, str) else " ".join(attempt.scopes)).split())
-    # Refresh and id tokens are dropped here: offline access is not requested, and a token we do
-    # not use must not be stored or logged.
+    # The id token is dropped here: a token we do not use must not be stored or logged. The
+    # refresh token, when the EHR issued one, is kept (encrypted) by the connection store.
     return TokenResponse(
         access_token=SecretStr(access_token),
         expires_at=clock() + timedelta(seconds=_expires_in(body.get("expires_in"))),
         scopes_granted=granted,
         patient=patient,
+        refresh_token=_refresh_token(body),
     )
+
+
+class RefreshRefused(SmartError):
+    """The EHR refused the refresh token for good (`invalid_grant`): expired, revoked, or the
+    patient ended the app's access. Only a new sign-in helps."""
+
+
+def refresh(
+    source: Source,
+    refresh_token: SecretStr,
+    registration: ClientRegistration,
+    keyring: Keyring,
+    http: requests.Session,
+    clock: Callable[[], datetime],
+    *,
+    allow_http: bool = False,
+    timeout: float = DEFAULT_TIMEOUT,
+) -> RenewedToken:
+    """A new access token from the refresh token, authenticated the way the launch was. Raises
+    RefreshRefused when the EHR refuses the token itself, SmartError for anything that may pass
+    (the network, the EHR down, our own credentials)."""
+    config = discover(source.iss, http, timeout, allow_http)
+    try:
+        fields, auth = _client_auth(source.auth_method, source.key_id, config.token_endpoint, registration, keyring)
+    except CredentialError as e:
+        log.error("vendor %s: %s", registration.vendor, e)
+        raise SmartError("This service is not set up to connect to this organization any more.") from e
+    data = {"grant_type": "refresh_token", "refresh_token": refresh_token.get_secret_value()}
+    r = _token_request(config.token_endpoint, {**data, **fields}, auth, http, timeout)
+    if r.status_code in (400, 401):
+        try:
+            error = r.json().get("error")
+        except (ValueError, AttributeError):
+            error = None
+        if error == "invalid_grant":
+            raise RefreshRefused("The organization ended this service's access.")
+    if r.status_code != 200:
+        raise SmartError(f"The organization refused to renew access ({r.status_code}).")
+    body = _json_object(r)
+    return RenewedToken(
+        access_token=SecretStr(_bearer(body)),
+        expires_at=clock() + timedelta(seconds=_expires_in(body.get("expires_in"))),
+        refresh_token=_refresh_token(body),
+    )
+
+
+def revoke(
+    source: Source,
+    refresh_token: SecretStr,
+    registration: ClientRegistration,
+    keyring: Keyring,
+    http: requests.Session,
+    *,
+    allow_http: bool = False,
+    timeout: float = DEFAULT_TIMEOUT,
+) -> bool:
+    """RFC 7009 revocation of the refresh token, when discovery lists a `revocation_endpoint`.
+    True when the EHR accepted it or has no endpoint (nothing more can be done); False when it
+    should be tried again. The assertion's audience is the token endpoint, as SMART specifies it
+    for client authentication."""
+    config = discover(source.iss, http, timeout, allow_http)
+    if not config.revocation_endpoint:
+        return True
+    try:
+        fields, auth = _client_auth(source.auth_method, source.key_id, config.token_endpoint, registration, keyring)
+    except CredentialError as e:
+        log.error("vendor %s: cannot revoke: %s", registration.vendor, e)
+        return True  # the material is gone; retrying will not bring it back
+    data = {"token": refresh_token.get_secret_value(), "token_type_hint": "refresh_token"}
+    try:
+        r = _token_request(config.revocation_endpoint, {**data, **fields}, auth, http, timeout)
+    except SmartError:
+        return False
+    # RFC 7009: 200 for success and for a token that is already invalid; 503 asks for a retry.
+    if r.status_code == 200:
+        return True
+    log.warning("vendor %s: revocation answered %d", registration.vendor, r.status_code)
+    return r.status_code not in (429, 500, 502, 503, 504)
 
 
 DEFAULT_EXPIRES_IN = 3600  # seconds, when the server does not say (RFC 6749 makes it optional)
