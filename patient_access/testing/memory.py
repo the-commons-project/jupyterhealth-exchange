@@ -9,6 +9,8 @@ from datetime import UTC, datetime, timedelta
 from typing import Generic
 from uuid import uuid4
 
+from pydantic import SecretStr
+
 from patient_access.core.interfaces import DeliveryProgress
 from patient_access.core.lease import Lease, LeaseLost
 from patient_access.core.models import (
@@ -16,6 +18,8 @@ from patient_access.core.models import (
     A,
     AuthAttempt,
     BlobMeta,
+    Connection,
+    ConnectionStatus,
     Endpoint,
     Job,
     JobId,
@@ -186,6 +190,103 @@ class MemoryJobStore(Generic[A]):
 
     def live_spool_refs(self) -> frozenset[str]:
         return frozenset(j.spool_ref for j in self._jobs.values() if j.spool_ref and not j.status.terminal)
+
+
+class MemoryConnectionStore(Generic[A]):
+    """Stores connections by value, with the same conditional writes as the ORM store."""
+
+    def __init__(self, clock: Callable[[], datetime] = utcnow) -> None:
+        self.clock = clock
+        self._rows: dict[str, Connection[A]] = {}
+        self._lock = threading.Lock()
+
+    def _copy(self, conn: Connection[A]) -> Connection[A]:
+        return conn.model_copy(deep=True)
+
+    def _drop(self, conn: Connection[A], reason: str, now: datetime) -> None:
+        conn.status, conn.refresh_token, conn.revoke = ConnectionStatus.ENDED, None, False
+        conn.ended_reason, conn.ended_at, conn.next_retry_at, conn.updated_at = reason, now, None, now
+
+    def create(self, connection: Connection[A]) -> Connection[A]:
+        with self._lock:
+            now = self.clock()
+            for other in self._rows.values():
+                if (
+                    other.status is ConnectionStatus.ACTIVE
+                    and other.participant.ref == connection.participant.ref
+                    and other.source.endpoint_id == connection.source.endpoint_id
+                ):
+                    self._drop(other, "replaced by a newer connection", now)
+            conn = self._copy(connection)
+            conn.id = conn.id or uuid4().hex
+            conn.updated_at = now
+            self._rows[conn.id] = conn
+            return self._copy(conn)
+
+    def get(self, connection_id: str) -> Connection[A]:
+        return self._copy(self._rows[connection_id])
+
+    def renewed(self, connection_id: str, refresh_token: SecretStr | None, now: datetime) -> None:
+        with self._lock:
+            conn = self._rows.get(connection_id)
+            if conn is not None and conn.status is ConnectionStatus.ACTIVE:
+                conn.refresh_token = refresh_token or conn.refresh_token
+                conn.updated_at = now
+
+    def end(self, connection_id: str, reason: str, revoke: bool, now: datetime) -> None:
+        with self._lock:
+            conn = self._rows.get(connection_id)
+            if conn is None or conn.status is not ConnectionStatus.ACTIVE:
+                return
+            if revoke and conn.refresh_token is not None:
+                conn.status, conn.revoke, conn.next_retry_at = ConnectionStatus.ENDING, True, None
+                conn.ended_reason, conn.ended_at, conn.updated_at = reason, now, now
+            else:
+                self._drop(conn, reason, now)
+
+    def active_for(self, ref: str) -> list[Connection[A]]:
+        return [self._copy(c) for c in self._rows.values() if c.participant.ref == ref and c.usable]
+
+    def end_for_participant(self, ref: str, reason: str, now: datetime) -> int:
+        ids = [c.id for c in self._rows.values() if c.participant.ref == ref and c.status is ConnectionStatus.ACTIVE]
+        for connection_id in ids:
+            self.end(connection_id, reason, True, now)
+        return len(ids)
+
+    def schedule_retry(self, connection_id: str, job_id: JobId, at: datetime, max_retries: int) -> int | None:
+        with self._lock:
+            conn = self._rows.get(connection_id)
+            if conn is None or not conn.usable or conn.retries >= max_retries:
+                return None
+            conn.retries += 1
+            conn.next_retry_at, conn.last_job_id, conn.updated_at = at, job_id, self.clock()
+            return conn.retries
+
+    def succeeded(self, connection_id: str, job_id: JobId) -> None:
+        with self._lock:
+            conn = self._rows.get(connection_id)
+            if conn is not None:
+                conn.retries, conn.next_retry_at, conn.last_job_id = 0, None, job_id
+
+    def claim_due(self, now: datetime) -> Connection[A] | None:
+        with self._lock:
+            due = sorted(
+                (c for c in self._rows.values() if c.usable and c.next_retry_at is not None and c.next_retry_at <= now),
+                key=lambda c: c.next_retry_at or now,
+            )
+            if not due:
+                return None
+            due[0].next_retry_at = None
+            return self._copy(due[0])
+
+    def ending(self) -> list[Connection[A]]:
+        return [self._copy(c) for c in self._rows.values() if c.status is ConnectionStatus.ENDING]
+
+    def revoked(self, connection_id: str, now: datetime) -> None:
+        with self._lock:
+            conn = self._rows.get(connection_id)
+            if conn is not None and conn.status is ConnectionStatus.ENDING:
+                conn.status, conn.refresh_token, conn.updated_at = ConnectionStatus.ENDED, None, now
 
 
 class MemoryBlobWriter:

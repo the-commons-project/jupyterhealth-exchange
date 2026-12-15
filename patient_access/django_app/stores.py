@@ -20,6 +20,8 @@ from patient_access.core.models import (
     TERMINAL_STATUSES,
     A,
     AuthAttempt,
+    Connection,
+    ConnectionStatus,
     Credentials,
     Job,
     JobId,
@@ -28,7 +30,7 @@ from patient_access.core.models import (
 from patient_access.core.vocab import FailureKind
 
 from .crypto import Crypto
-from .models import AuthAttemptRecord, JobRecord
+from .models import AuthAttemptRecord, ConnectionRecord, JobRecord
 
 log = logging.getLogger("patient_access.stores")
 
@@ -263,3 +265,147 @@ class OrmJobStore(Generic[A]):
             .values_list("spool_ref", flat=True)
         )
         return frozenset(str(r) for r in refs if r)
+
+
+_ACTIVE = ConnectionStatus.ACTIVE.value
+
+
+class OrmConnectionStore(Generic[A]):
+    """Connections as rows; the refresh token encrypted. Every change is one conditional UPDATE
+    (`ConnectionStore`), so concurrent writers cannot undo each other."""
+
+    def __init__(self, attrs_type: type[A], crypto: Crypto) -> None:
+        self.model = cast("type[Connection[A]]", Connection[attrs_type])  # type: ignore[valid-type]
+        self.crypto = crypto
+
+    def _connection(self, row: ConnectionRecord) -> Connection[A]:
+        body = row.body if isinstance(row.body, dict) else {}
+        return self.model.model_validate(
+            {
+                "id": row.id,
+                "participant": body.get("participant"),
+                "source": body.get("source"),
+                "status": row.status,
+                "refresh_token": self.crypto.decrypt(row.refresh_token_enc) if row.refresh_token_enc else None,
+                "revoke": row.revoke,
+                "ended_reason": row.ended_reason or None,
+                "retries": row.retries,
+                "next_retry_at": row.next_retry_at,
+                "last_job_id": row.last_job_id,
+                "created_at": row.created_at,
+                "updated_at": row.updated_at,
+                "ended_at": row.ended_at,
+            }
+        )
+
+    def _ended(self, reason: str, now: datetime) -> dict[str, object]:
+        return {
+            "status": ConnectionStatus.ENDED.value,
+            "refresh_token_enc": "",
+            "revoke": False,
+            "ended_reason": reason[:200],
+            "ended_at": now,
+            "next_retry_at": None,
+        }
+
+    def create(self, connection: Connection[A]) -> Connection[A]:
+        token = connection.refresh_token
+        with transaction.atomic():
+            ConnectionRecord.objects.filter(
+                status=_ACTIVE,
+                participant_ref=connection.participant.ref,
+                endpoint_id=connection.source.endpoint_id,
+            ).update(**self._ended("replaced by a newer connection", timezone.now()))
+            row = ConnectionRecord(
+                status=connection.status.value,
+                participant_ref=connection.participant.ref,
+                endpoint_id=connection.source.endpoint_id,
+                body={
+                    "participant": connection.participant.model_dump(mode="json"),
+                    "source": connection.source.model_dump(mode="json"),
+                },
+                refresh_token_enc=self.crypto.encrypt(token.get_secret_value()) if token else "",
+                created_at=connection.created_at,
+            )
+            row.save(force_insert=True)
+        return self._connection(row)
+
+    def get(self, connection_id: str) -> Connection[A]:
+        try:
+            return self._connection(ConnectionRecord.objects.get(id=connection_id))
+        except ConnectionRecord.DoesNotExist:
+            raise KeyError(connection_id) from None
+
+    def renewed(self, connection_id: str, refresh_token: SecretStr | None, now: datetime) -> None:
+        if refresh_token is None:
+            return
+        ConnectionRecord.objects.filter(id=connection_id, status=_ACTIVE).update(
+            refresh_token_enc=self.crypto.encrypt(refresh_token.get_secret_value()), updated_at=now
+        )
+
+    def end(self, connection_id: str, reason: str, revoke: bool, now: datetime) -> None:
+        active = ConnectionRecord.objects.filter(id=connection_id, status=_ACTIVE)
+        if revoke:
+            active.exclude(refresh_token_enc="").update(
+                status=ConnectionStatus.ENDING.value,
+                revoke=True,
+                ended_reason=reason[:200],
+                ended_at=now,
+                next_retry_at=None,
+                updated_at=now,
+            )
+        active.update(**self._ended(reason, now), updated_at=now)
+
+    def active_for(self, ref: str) -> list[Connection[A]]:
+        rows = ConnectionRecord.objects.filter(participant_ref=ref, status=_ACTIVE).exclude(refresh_token_enc="")
+        return [self._connection(r) for r in rows]
+
+    def end_for_participant(self, ref: str, reason: str, now: datetime) -> int:
+        ids = list(ConnectionRecord.objects.filter(participant_ref=ref, status=_ACTIVE).values_list("id", flat=True))
+        for connection_id in ids:
+            self.end(connection_id, reason, True, now)
+        return len(ids)
+
+    def schedule_retry(self, connection_id: str, job_id: JobId, at: datetime, max_retries: int) -> int | None:
+        with transaction.atomic():
+            row = (
+                ConnectionRecord.objects.select_for_update()
+                .filter(id=connection_id, status=_ACTIVE, retries__lt=max_retries)
+                .exclude(refresh_token_enc="")
+                .first()
+            )
+            if row is None:
+                return None
+            retries = row.retries + 1
+            ConnectionRecord.objects.filter(id=row.id).update(
+                retries=retries, next_retry_at=at, last_job_id=job_id, updated_at=timezone.now()
+            )
+            return retries
+
+    def succeeded(self, connection_id: str, job_id: JobId) -> None:
+        ConnectionRecord.objects.filter(id=connection_id).update(
+            retries=0, next_retry_at=None, last_job_id=job_id, updated_at=timezone.now()
+        )
+
+    def claim_due(self, now: datetime) -> Connection[A] | None:
+        with transaction.atomic():
+            row = (
+                ConnectionRecord.objects.select_for_update(skip_locked=True)
+                .filter(status=_ACTIVE, next_retry_at__lte=now)
+                .exclude(refresh_token_enc="")
+                .order_by("next_retry_at")
+                .first()
+            )
+            if row is None:
+                return None
+            ConnectionRecord.objects.filter(id=row.id).update(next_retry_at=None)
+            row.next_retry_at = None
+        return self._connection(row)
+
+    def ending(self) -> list[Connection[A]]:
+        return [self._connection(r) for r in ConnectionRecord.objects.filter(status=ConnectionStatus.ENDING.value)]
+
+    def revoked(self, connection_id: str, now: datetime) -> None:
+        ConnectionRecord.objects.filter(id=connection_id, status=ConnectionStatus.ENDING.value).update(
+            status=ConnectionStatus.ENDED.value, refresh_token_enc="", updated_at=now
+        )

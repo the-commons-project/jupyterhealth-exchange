@@ -332,6 +332,7 @@ def _finish(module: Module, patient: Patient, attempt: AuthAttempt[LaunchAttrs],
             jobs=module.jobs,
             dispatcher=module.dispatcher,
             clock=module.clock,
+            connections=module.connections,
         )
 
 

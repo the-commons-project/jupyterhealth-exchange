@@ -4,7 +4,8 @@ JHE's schema has three levels (vendor, brand with its base URL, location), so th
 endpoint is the brand and there is no customer level (Simon Q12). Selection ids are location pks,
 what the picker already sends. Everything that differs between vendors is set on the vendor row,
 so an operator changes it on the EHRs admin page without a release: its `ehr_client_id` (the same
-registration the EHR Patient Portal uses), the scopes its sign-in needs beyond the standard, its
+registration the EHR Patient Portal uses; for a confidential client, the confidential app's id,
+which the browser-side portal cannot use), its client type and signing keys, the scopes its sign-in needs beyond the standard, its
 SMART scope version, whether the vendor's own screen asks the patient which record types to share,
 and replacement searches for rows of the query table. The query table itself is the library's.
 This is the only module that reads those tables for the library, so a schema change touches it and
@@ -13,8 +14,11 @@ nothing else.
 
 from __future__ import annotations
 
-from core.models import EhrBrandLocation, EhrVendor
+from core.models import EhrBrand, EhrBrandLocation, EhrVendor
+from core.models.ehr_brand import CLIENT_TYPE_CONFIDENTIAL
+from core.patient_access.signing_keys import owner_methods_query
 from core.patient_access.vendor_rows import scope_version_of
+from patient_access.core.credentials import PUBLIC, AuthMethod, AuthMethodName
 from patient_access.core.models import Brand, Endpoint, Facility, Selection
 from patient_access.core.source_settings import SourceSettings
 from patient_access.core.vendors import vendor_settings
@@ -40,6 +44,28 @@ def selection_for(loc: EhrBrandLocation) -> Selection:
     )
 
 
+OFFLINE_ACCESS = "offline_access"
+
+
+def _methods(vendor: EhrVendor, endpoint: Endpoint) -> tuple[AuthMethod, ...]:
+    """How JHE authenticates at this endpoint's token endpoint. A confidential client signs with
+    the keys whose private half JHE holds, newest first: the brand's own when the brand overrides
+    the vendor with a confidential client, otherwise the vendor's. A confidential client with no
+    such key has no method, so the launch says the organization is not set up yet."""
+    brand = (
+        EhrBrand.objects.select_related("vendor").filter(id=int(endpoint.id), vendor=vendor).first()
+        if endpoint.id.isdigit()
+        else None
+    )
+    client_type = brand.effective_client_type if brand is not None else vendor.client_type
+    if client_type != CLIENT_TYPE_CONFIDENTIAL:
+        return (PUBLIC,)
+    owner = {"brand": brand} if brand is not None and brand.client_type_override else {"vendor": vendor}
+    return tuple(
+        AuthMethod(method=AuthMethodName.PRIVATE_KEY_JWT, kid=k.kid, alg=k.alg) for k in owner_methods_query(**owner)
+    )
+
+
 def _type_choice(row: EhrVendor | None) -> TypeChoice:
     return TypeChoice.EHR if row is not None and row.skip_type_checklist else TypeChoice.HOST
 
@@ -57,10 +83,15 @@ class JheOrmDirectory:
         row = EhrVendor.objects.filter(name=endpoint.vendor).first()
         if row is None or not row.ehr_client_id:
             raise KeyError(endpoint.vendor)
+        methods = _methods(row, endpoint)
+        # A confidential client asks for a refresh token: it renews a long pull's access token and
+        # lets a failed pull run again (patient_access/core/connections.py).
+        offline = (OFFLINE_ACCESS,) if methods != (PUBLIC,) else ()
         return vendor_settings(
             vendor_name=endpoint.vendor,
             client_id=row.ehr_client_id,
-            extra_scopes=tuple(row.extra_scopes.split()),
+            extra_scopes=(*row.extra_scopes.split(), *offline),
+            methods=methods,
             type_choice=_type_choice(row),
             scope_version=scope_version_of(endpoint.vendor, row.scope_version),
             query_overrides=row.query_override_map(),

@@ -21,6 +21,7 @@ import re
 from collections.abc import Mapping
 from urllib.parse import parse_qsl
 
+from .credentials import PUBLIC, AuthMethod
 from .profiles import USCDI_PROFILE
 from .source_settings import BASE_SCOPES, ClientRegistration, FetchProfile, QuerySpec, SourceSettings
 from .vocab import ScopeVersion, TypeChoice
@@ -74,6 +75,7 @@ def vendor_settings(
     scope_version: ScopeVersion = ScopeVersion.V1,
     query_overrides: Mapping[str, str] | None = None,
     profile: FetchProfile = USCDI_PROFILE,
+    methods: tuple[AuthMethod, ...] = (PUBLIC,),
 ) -> SourceSettings:
     """One vendor's settings: the host's row (`query_overrides` is row id -> replacement search)
     applied to the query table. An override `check_query_override` refuses is dropped and logged,
@@ -90,6 +92,7 @@ def vendor_settings(
         registration=ClientRegistration(
             vendor=vendor_name,
             client_id=client_id,
+            methods=methods,
             base_scopes=tuple(dict.fromkeys((*BASE_SCOPES, *extra_scopes))),
             scope_version=scope_version,
         ),

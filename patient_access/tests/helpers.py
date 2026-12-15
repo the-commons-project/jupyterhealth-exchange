@@ -59,11 +59,13 @@ SELECTION = Selection(
 )
 
 
-def source_settings(client_id: str = "client-1") -> SourceSettings:
-    # The SMART sandbox's settings: its DocumentReferences carry no category.
-    return vendor_settings(
+def source_settings(client_id: str = "client-1", page_size: int | None = None) -> SourceSettings:
+    # The SMART sandbox's settings: its DocumentReferences carry no category. Unpaged unless a test
+    # asks, so the fake servers match the queries as the rows write them.
+    s = vendor_settings(
         vendor_name="Example Vendor", client_id=client_id, query_overrides={"documents": "DocumentReference"}
     )
+    return s.model_copy(update={"fetch": s.fetch.model_copy(update={"page_size": page_size})})
 
 
 def participant(**attrs: int) -> Participant[HostAttrs]:

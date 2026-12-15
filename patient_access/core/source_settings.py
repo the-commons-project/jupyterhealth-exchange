@@ -78,16 +78,21 @@ class DocumentProfile(Value):
     prefer: tuple[str, ...] = ("text/plain", "text/html", "application/pdf", "text/rtf", "application/xml")
     # How long to wait for a document's first byte. Longer than a search's: a generated C-CDA is
     # built when it is asked for, and Oracle Health takes 20 to 30 seconds over a large record.
-    timeout_seconds: float = 120.0
+    timeout_seconds: float = 1200.0  # 10x for slow EHRs; temporary, until timeouts are per vendor
 
 
 class FetchProfile(Value):
     name: str
     queries: tuple[QuerySpec, ...]
-    page_cap: int = 200
-    page_size: int | None = None  # adds _count when set
-    timeout_seconds: float = 30.0
-    max_retries: int = 3
+    # Searches are paged: one request for a large record's whole list can take minutes (Oracle
+    # Health's sandbox: 4,409 Conditions in one 162-second answer), and a page is saved as it
+    # comes. The cap is per row: page_cap x page_size resources at most.
+    page_cap: int = 1000
+    page_size: int | None = 100  # adds _count, unless the row's query sets its own
+    # 10x for slow EHRs (Oracle Health's sandbox ran Condition searches past 30 s); temporary,
+    # until timeouts are set per vendor.
+    timeout_seconds: float = 300.0
+    max_retries: int = 8  # with waits growing to 5 minutes: a slow EHR is waited for
     documents: DocumentProfile = DocumentProfile()
 
     @model_validator(mode="after")

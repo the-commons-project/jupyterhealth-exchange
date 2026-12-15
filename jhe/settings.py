@@ -123,6 +123,8 @@ PATIENT_ACCESS = {
     "DIRECTORY": "core.patient_access.directory.JheOrmDirectory",
     "SETTINGS_PROVIDER": "core.patient_access.settings.read_patient_access_settings",
     "DELIVERY_GUARD": "core.patient_access.consent.require_consent",
+    # Confidential clients sign their token requests with the EhrClientKey rows (EHRs admin page).
+    "SIGNING_KEYS": "core.patient_access.signing_keys.signing_keys",
     # The HTTP library logs each request line (query string included, so the EHR patient id) at
     # DEBUG; off, its loggers are pinned to WARNING. Turn on for local debugging only.
     "HTTP_DEBUG_LOGGING": os.getenv("PATIENT_ACCESS_HTTP_DEBUG_LOGGING", "").strip().lower() in ("1", "true", "yes"),

@@ -9,7 +9,7 @@ from django.db.models.signals import post_delete, post_save, pre_save
 from django.dispatch import receiver
 
 from core.context_processors import SAML2_SINGLE_SOCIAL_APP_CACHE_KEY
-from core.models import JheSetting, Practitioner
+from core.models import JheSetting, Patient, Practitioner, StudyPatient, StudyPatientScopeConsent
 from core.services.jhe_settings import setting_cache_key
 
 User = get_user_model()
@@ -48,3 +48,20 @@ def on_superuser_created(sender, instance, created, **kwargs):
     if created and instance.is_superuser:
         logger.debug("post_save: superuser %s - adding Practitioner", instance.email)
         Practitioner.objects.create(jhe_user=instance)
+
+
+# uscdi-patient-access: a patient's EHR connections end when their consent does.
+@receiver(post_save, sender=StudyPatientScopeConsent)
+@receiver(post_delete, sender=StudyPatientScopeConsent)
+def end_connections_on_consent_change(sender, instance, **kwargs):
+    from core.patient_access.withdrawal import after_commit
+
+    after_commit(study_patient_id=instance.study_patient_id)
+
+
+@receiver(post_delete, sender=StudyPatient)
+@receiver(post_delete, sender=Patient)
+def end_connections_on_membership_change(sender, instance, **kwargs):
+    from core.patient_access.withdrawal import after_commit
+
+    after_commit(instance.patient_id if sender is StudyPatient else instance.id)
