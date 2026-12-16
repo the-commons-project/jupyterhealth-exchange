@@ -15,13 +15,14 @@ link-local address, since this server follows URLs it did not choose. A refused 
 from __future__ import annotations
 
 import ipaddress
+import logging
 import socket
 import time
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from enum import StrEnum
-from urllib.parse import urljoin, urlsplit
+from urllib.parse import urlencode, urljoin, urlsplit
 
 import requests
 from pydantic import SecretStr
@@ -32,6 +33,9 @@ from .lease import Lease
 from .source_settings import FetchProfile
 
 EXPIRY_MARGIN = timedelta(seconds=30)
+request_log = logging.getLogger("patient_access.requests")
+"""One line per EHR request, retry and renewal. The URLs carry the EHR patient id, so the host
+keeps this at WARNING unless it switches HTTP debug logging on (django_app/apps.py)."""
 MAX_REDIRECTS = 5
 
 
@@ -194,7 +198,9 @@ class FhirClient:
         if self.lease is not None:
             self.lease.check()
         if self.expires_at is not None and self.clock() >= self.expires_at - self._margin():
+            request_log.info("access token expires at %s: renewing", f"{self.expires_at:%H:%M:%S}")
             if not self._renewed():
+                request_log.info("token renewal failed")
                 raise TokenExpired()
 
     def absolute(self, url: str) -> str:
@@ -226,6 +232,7 @@ class FhirClient:
             try:
                 r = self._get_once(url, params, accept, stream, timeout, http)
             except Unauthorized:
+                request_log.info("401 from the EHR: renewing the token and asking again")
                 # Renew and try again. A 401 straight after a renewal is waited on and retried
                 # like a 5xx, up to the same limit, so only a token the EHR keeps refusing ends it.
                 if refused_after_renewal:
@@ -265,6 +272,7 @@ class FhirClient:
                 if asked > MAX_RETRY_AFTER:
                     raise RetryAfterTooLong(f"the server asked to retry after {asked:.0f} s")
                 wait = max(asked, 0.0)
+        request_log.info("retry %d of %d in %.0fs", tried + 1, self.profile.max_retries, wait)
         self.sleep(wait)
 
     def _get_once(
@@ -281,14 +289,22 @@ class FhirClient:
         headers: dict[str, str] = {**self._auth, "Accept": accept}
         for _ in range(MAX_REDIRECTS + 1):
             self.requests += 1
-            r = (http or self.http).get(
-                full,
-                params=params,
-                headers=headers,
-                timeout=timeout if timeout is not None else self.profile.timeout_seconds,
-                stream=stream,
-                allow_redirects=False,
-            )
+            started = time.monotonic()
+            try:
+                r = (http or self.http).get(
+                    full,
+                    params=params,
+                    headers=headers,
+                    timeout=timeout if timeout is not None else self.profile.timeout_seconds,
+                    stream=stream,
+                    allow_redirects=False,
+                )
+            except requests.RequestException as e:
+                request_log.info(
+                    "GET %s -> %s after %.1fs", _shown(full, params), type(e).__name__, time.monotonic() - started
+                )
+                raise
+            request_log.info("GET %s -> %d in %.1fs", _shown(full, params), r.status_code, time.monotonic() - started)
             location = r.headers.get("Location")
             if not (r.is_redirect and location):
                 if r.status_code == 401 and "Authorization" in headers and origin(full) == self._origin:
@@ -314,6 +330,11 @@ class FhirClient:
         return self._get(
             url, None, accept, stream=True, timeout=self.profile.documents.timeout_seconds, http=self.document_http
         )
+
+
+def _shown(url: str, params: Mapping[str, str] | None) -> str:
+    """The URL as requested, query included, for the request log."""
+    return f"{url}?{urlencode(params)}" if params else url
 
 
 def _credentials_cross(from_url: str, to_url: str) -> bool:

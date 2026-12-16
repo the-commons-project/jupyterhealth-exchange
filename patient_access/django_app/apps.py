@@ -9,13 +9,16 @@ from django.core.exceptions import ImproperlyConfigured
 from django.core.signals import setting_changed
 
 HTTP_LIBRARY_LOGGERS = ("urllib3", "urllib3.connectionpool", "urllib3.util.retry")
+REQUEST_LOGGER = "patient_access.requests"  # the FHIR client's line per request (client.py)
 
 
 def quiet_http_library(debug_logging: bool) -> None:
-    """The HTTP library logs each request line, query string included, at DEBUG; a search URL
-    carries the EHR patient id. Pinned to WARNING unless HTTP_DEBUG_LOGGING is on."""
+    """The HTTP library logs each request line, query string included, at DEBUG, and the FHIR
+    client logs each request, retry and renewal at INFO; a search URL carries the EHR patient
+    id. Both are pinned to WARNING unless HTTP_DEBUG_LOGGING is on."""
     for name in HTTP_LIBRARY_LOGGERS:
         logging.getLogger(name).setLevel(logging.NOTSET if debug_logging else logging.WARNING)
+    logging.getLogger(REQUEST_LOGGER).setLevel(logging.INFO if debug_logging else logging.WARNING)
 
 
 def configure() -> None:

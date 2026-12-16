@@ -127,7 +127,9 @@ PATIENT_ACCESS = {
     "SIGNING_KEYS": "core.patient_access.signing_keys.signing_keys",
     # The HTTP library logs each request line (query string included, so the EHR patient id) at
     # DEBUG; off, its loggers are pinned to WARNING. Turn on for local debugging only.
-    "HTTP_DEBUG_LOGGING": os.getenv("PATIENT_ACCESS_HTTP_DEBUG_LOGGING", "").strip().lower() in ("1", "true", "yes"),
+    # On by default in development (DEBUG): each EHR request, retry and token renewal is logged.
+    "HTTP_DEBUG_LOGGING": os.getenv("PATIENT_ACCESS_HTTP_DEBUG_LOGGING", "true" if DEBUG else "").strip().lower()
+    in ("1", "true", "yes"),
     "ALLOW_HTTP": DEBUG,  # http EHR endpoints in development only
 }
 
