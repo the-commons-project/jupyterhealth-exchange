@@ -297,24 +297,41 @@ async function upaDone(params) {
   });
 }
 
+// A pull the patient can still follow: running, or failed with a repeat on its way.
+function upaInProgress(job) {
+  return !job.terminal || job.failureKind === "retry_later";
+}
+
 // The patient's connected hospitals for a data source: each FhirSource with its latest delivered
-// pull. A patient may connect any number; each pull is its own bundle under its own hospital.
+// pull, and the pull in progress when there is one, so a patient who comes back through the
+// invitation link can follow it. A patient may connect any number; each pull is its own bundle
+// under its own hospital.
 function upaHospitals(fhirSources, jobs, dataSourceId) {
   const latestBy = {};
-  jobs
-    .filter((j) => j.status === "done")
-    .forEach((j) => {
-      if (!latestBy[j.fhirSourceId]) latestBy[j.fhirSourceId] = j; // newest first
-    });
+  const runningBy = {};
+  jobs.forEach((j) => {
+    // newest first: the first of each kind per hospital is the latest
+    if (j.status === "done" && !latestBy[j.fhirSourceId]) latestBy[j.fhirSourceId] = j;
+    if (!(j.fhirSourceId in runningBy)) runningBy[j.fhirSourceId] = upaInProgress(j) ? j : null;
+  });
   return fhirSources
     .filter((fs) => String(fs.dataSource) === String(dataSourceId))
     .sort((a, b) => a.id - b.id)
     .map((fs) => {
       const latest = latestBy[fs.id] || null;
+      const running = runningBy[fs.id] || null;
       const when = latest && latest.finishedAt ? new Date(latest.finishedAt).toLocaleDateString() : null;
+      const sent = latest ? `${upaRecords(latest)} records sent${when ? ` on ${when}` : ""}` : "Not yet synced";
       return {
         name: fs.ehrBrandLocationName || fs.label,
-        detail: latest ? `${upaRecords(latest)} records sent${when ? ` on ${when}` : ""}` : "Not yet synced",
+        detail: sent,
+        progress: running
+          ? running.terminal
+            ? "The last attempt hit a problem; it will be tried again automatically."
+            : upaProgressCopy(running)
+          : null,
+        progressJob: running && !running.terminal ? running.id : null,
+        dataSourceId: dataSourceId,
         receipt: latest ? upaReceipt(latest) : null,
       };
     });
@@ -481,7 +498,11 @@ async function upaSendingElsewhere() {
   const lede = document.querySelector("#pf_main .pf-lede");
   if (lede) lede.textContent = "Your records are being sent to your study. You can close this page; it keeps going.";
   const copy = document.querySelector("#pf_main .pf-import-card__copy");
-  if (copy) copy.textContent = "To follow progress, open the link from your invitation email.";
+  if (copy) {
+    copy.textContent =
+      "To follow progress, open the link from your invitation email and choose your study's records; " +
+      "the organization shows how far the transfer has got.";
+  }
 }
 
 // Page entry point. Without a token (and no invitation code to redeem), two screens still show:
