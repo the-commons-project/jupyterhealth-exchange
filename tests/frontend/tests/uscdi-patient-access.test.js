@@ -288,6 +288,24 @@ describe("hub and manage", () => {
     expect(rows[0].receipt.total).toBe(5);
     expect(rows[1].detail).toBe("Not yet synced");
     expect(rows[1].receipt).toBeNull();
+    expect(rows[0].progress).toBeNull(); // its newest pull was delivered
+  });
+
+  test("a pull in progress shows how far it has got and links to its progress screen", () => {
+    const running = {
+      ...JOB,
+      id: "j-run",
+      status: "fetching",
+      terminal: false,
+      types: [{ label: "Labs", resourceType: "Observation", status: "ok", count: 3 }, { label: "Vitals", resourceType: "Observation", status: "pending", count: 0 }],
+    };
+    const retrying = { ...JOB, id: "j-retry", status: "failed_terminal", terminal: true, failureKind: "retry_later", fhirSourceId: 90002 };
+    const rows = window.upaHospitals([CLINIC, HOSPITAL], [running, retrying, JOB], 5);
+    expect(rows[0].progress).toBe("1 of 2 record types fetched · 3 records so far");
+    expect(rows[0].progressJob).toBe("j-run");
+    expect(rows[0].detail).toMatch(/^5 records sent on /); // the earlier delivery still shows
+    expect(rows[1].progress).toMatch(/tried again automatically/);
+    expect(rows[1].progressJob).toBeNull();
   });
 
   test("manage lists every connected hospital and offers to connect another", async () => {
@@ -505,4 +523,3 @@ describe("the page's start", () => {
     window.PF_ROUTES.hub = hub;
   });
 });
-
