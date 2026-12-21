@@ -19,7 +19,7 @@ def set_smart_sandbox_overrides(apps, schema_editor):
 
 class Migration(migrations.Migration):
     dependencies = [
-        ("core", "0054_ehrvendor_oracle_health_binary_read"),
+        ("core", "0053_ehrvendor_sign_in_settings"),
     ]
 
     operations = [

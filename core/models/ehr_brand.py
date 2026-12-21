@@ -82,14 +82,15 @@ class EhrVendor(models.Model):
     # USCDI Patient Access only (the EHR Patient Portal does not read these).
     skip_type_checklist = models.BooleanField(
         default=False,
-        help_text="The EHR's own authorization screen asks the patient which record types to share, so JHE "
-        "skips its checklist and requests every supported scope (Epic).",
+        help_text="The EHR's own authorization screen asks the patient which record types to share, so the "
+        "server-side pull skips JHE's checklist and requests every supported scope (Epic). The EHR Patient "
+        "Portal shows its checklist regardless.",
     )
     extra_scopes = models.TextField(
         blank=True,
         default="",
-        help_text="Space-separated scopes requested in addition to openid fhirUser launch/patient, for an "
-        "EHR whose sign-in or records need more (Epic: profile).",
+        help_text="Scopes requested in addition to openid fhirUser launch/patient, for an EHR whose sign-in or "
+        "records need more (Epic: profile; Oracle Health: patient/Binary.read). Stored space-separated.",
     )
     # The library's ScopeVersion values, spelled out so defining the model does not import it.
     SCOPE_VERSIONS = [("v1", "v1 (patient/X.read)"), ("v2", "v2 (patient/X.rs)")]
