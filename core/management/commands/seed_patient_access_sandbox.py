@@ -73,6 +73,7 @@ class Command(BaseCommand):
         vendor, _ = EhrVendor.objects.get_or_create(name=spec.vendor)
         vendor.ehr_client_id = spec.client_id  # the sandbox accepts any client id
         vendor.supported_scopes = " ".join(EhrVendor.SUPPORTED_SCOPES)
+        vendor.query_overrides = EhrVendor.defaults_for(spec.vendor).get("query_overrides", [])
         vendor.save()
         names = [b.name for b in spec.brands]
         EhrBrand.objects.filter(vendor=vendor).exclude(name__in=names).delete()

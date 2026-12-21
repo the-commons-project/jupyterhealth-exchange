@@ -149,10 +149,17 @@ def import_brands_bundle(bundle, vendor_name, *, settings=None, sandbox_vendor_n
         if name not in vendor_cache:
             wanted = settings if settings is not None and name == vendor_name else EhrVendor.defaults_for(name)
             vendor, created = EhrVendor.objects.get_or_create(name=name, defaults=wanted)
-            has = (vendor.skip_type_checklist, _scopes(vendor.extra_scopes))
+            has = (
+                vendor.skip_type_checklist,
+                _scopes(vendor.extra_scopes),
+                vendor.scope_version,
+                vendor.query_overrides,
+            )
             if not created and has != (
                 wanted.get("skip_type_checklist", False),
                 _scopes(wanted.get("extra_scopes", "")),
+                wanted.get("scope_version", "v1"),
+                wanted.get("query_overrides", []),
             ):
                 kept.append(name)
             vendor_cache[name] = vendor
@@ -279,7 +286,10 @@ class Command(BaseCommand):
             if not vendor_name:
                 raise CommandError("--vendor needs a vendor row name")
             if vendor_name in EhrVendor.DEFAULTS_BY_NAME:
-                raise CommandError(f'"{vendor_name}" is a known vendor\'s row: use --epic or --oracle-health')
+                raise CommandError(
+                    f'"{vendor_name}" is a row with built-in settings: use --epic or --oracle-health, or '
+                    "seed_patient_access_sandbox for the SMART Sandbox"
+                )
             kwargs = {
                 "vendor_name": vendor_name,
                 "settings": {

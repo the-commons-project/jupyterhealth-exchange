@@ -103,6 +103,71 @@ def test_superuser_can_set_the_sign_in_settings(superuser_client, vendor):
     assert row["skipTypeChecklist"] is True and row["extraScopes"] == "profile"
 
 
+def test_superuser_can_set_the_scope_version_and_query_overrides(superuser_client, vendor):
+    overrides = [{"row": "summary-documents", "query": "DocumentReference/$docref"}]
+    r = superuser_client.patch(f"{URL}/{vendor.id}", {"scopeVersion": "v2", "queryOverrides": overrides})
+    assert r.status_code == 200, r.text
+    vendor.refresh_from_db()
+    assert vendor.scope_version == "v2" and vendor.query_overrides == overrides
+    row = next(row for row in superuser_client.get(URL).json()["results"] if row["id"] == vendor.id)
+    assert row["scopeVersion"] == "v2" and row["queryOverrides"] == overrides
+
+
+def test_a_new_vendor_gets_v1_and_no_overrides(superuser_client):
+    r = superuser_client.post(URL, {"name": "Cerner"})
+    assert r.status_code == 201, r.text
+    assert r.json()["scopeVersion"] == "v1" and r.json()["queryOverrides"] == []
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        [{"row": "documents", "query": "Observation"}],  # off the row's resource type
+        [{"row": "documents", "query": "https://evil.example/DocumentReference"}],
+        [{"row": "documents", "query": "DocumentReference/%2e%2e/Observation"}],
+        [{"row": "documents", "query": "DocumentReference?date=ge2020&date=le2021"}],
+        [{"row": "no-such-row", "query": "DocumentReference"}],
+        [{"row": "documents", "query": "DocumentReference"}, {"row": "documents", "query": "DocumentReference"}],
+        [{"row": "documents"}],
+        {"documents": "DocumentReference"},
+    ],
+)
+def test_a_bad_query_override_is_refused(superuser_client, vendor, overrides):
+    r = superuser_client.patch(f"{URL}/{vendor.id}", {"queryOverrides": overrides})
+    assert r.status_code == 400, r.text
+    assert "queryOverrides" in r.json()
+    vendor.refresh_from_db()
+    assert vendor.query_overrides == []
+
+
+def test_an_unknown_scope_version_is_refused(superuser_client, vendor):
+    r = superuser_client.patch(f"{URL}/{vendor.id}", {"scopeVersion": "v3"})
+    assert r.status_code == 400, r.text
+
+
+def test_the_django_admin_form_refuses_a_bad_override(vendor):
+    from core.admin import EhrVendorAdminForm
+
+    data = {"name": vendor.name, "scope_version": "v1", "extra_scopes": ""}
+    bad = EhrVendorAdminForm(
+        {**data, "query_overrides": '[{"row": "documents", "query": "Observation"}]'}, instance=vendor
+    )
+    assert not bad.is_valid() and "must be DocumentReference" in str(bad.errors["query_overrides"])
+    good = EhrVendorAdminForm(
+        {**data, "query_overrides": '[{"row": "documents", "query": "DocumentReference"}]'}, instance=vendor
+    )
+    assert good.is_valid(), good.errors
+
+
+def test_the_smart_sandbox_defaults_carry_its_documents_override():
+    """What bootstrap and import_ehr_brands give a new row of that name (EhrVendor.defaults_for)."""
+    assert EhrVendor.defaults_for(EhrVendor.SMART_SANDBOX)["query_overrides"] == [
+        {"row": "documents", "query": "DocumentReference"}
+    ]
+    EhrVendor.defaults_for(EhrVendor.SMART_SANDBOX)["query_overrides"].clear()  # a copy each time
+    assert EhrVendor.defaults_for(EhrVendor.SMART_SANDBOX)["query_overrides"]
+
+
 def test_superuser_can_update(superuser_client, vendor):
     r = superuser_client.patch(f"{URL}/{vendor.id}", {"ehrClientId": "rotated-client-id"})
     assert r.status_code == 200, r.text
