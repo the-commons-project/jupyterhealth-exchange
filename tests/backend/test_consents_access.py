@@ -8,6 +8,8 @@ and an authorized practitioner reads a patient's consents. A patient cannot read
 import pytest
 from rest_framework.test import APIClient
 
+from core.models import StudyPatientScopeConsent
+
 
 @pytest.fixture
 def patient_client(patient):
@@ -33,3 +35,11 @@ def test_authorized_practitioner_reads_patient_consents(api_client, patient, hr_
     resp = api_client.get(f"/api/v1/patients/{patient.id}/consents")
     assert resp.status_code == 200
     assert "consolidatedConsentedScopes" in resp.json()
+
+
+@pytest.mark.parametrize("debug, consents_left", [(False, True), (True, False)])
+def test_reset_param_deletes_consents_only_in_debug(api_client, patient, hr_study, settings, debug, consents_left):
+    settings.DEBUG = debug
+    resp = api_client.get(f"/api/v1/patients/{patient.id}/consents?reset=true")
+    assert resp.status_code == 200
+    assert StudyPatientScopeConsent.objects.filter(study_patient__patient=patient).exists() is consents_left

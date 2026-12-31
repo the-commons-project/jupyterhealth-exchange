@@ -2,6 +2,7 @@ import inspect
 import logging
 from datetime import datetime
 
+from django.conf import settings
 from django.core.exceptions import ValidationError as DjangoValidationError
 from django.core.validators import validate_email
 from django.db import IntegrityError, transaction
@@ -327,7 +328,8 @@ class PatientViewSet(ModelViewSet):
             # if this is a practitioner, check they're authorized
             if (request.user.is_practitioner()) and not Patient.practitioner_authorized(request.user.id, int(pk)):
                 raise PermissionDenied("This Practitioner not authorized to access this Patient")
-            if self.request.GET.get("reset") == "true":  # used for dev an testing
+            # Deletes on a GET: a development aid for the admin debug page, never live in production
+            if settings.DEBUG and self.request.GET.get("reset") == "true":
                 reset_count = 0
                 for study_patient in StudyPatient.objects.filter(patient_id=int(pk)):
                     for study_patient_scope_consent in StudyPatientScopeConsent.objects.filter(

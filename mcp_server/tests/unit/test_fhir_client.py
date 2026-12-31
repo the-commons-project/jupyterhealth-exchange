@@ -139,3 +139,10 @@ async def test_path_that_would_reach_another_endpoint_is_refused(auth, path):
             with pytest.raises(ValueError):
                 await client.admin_get(path)
         assert not router.calls
+
+
+@pytest.mark.asyncio
+async def test_id_cannot_add_a_query_to_the_path(auth):
+    async with JheClient("http://jhe") as client:
+        with pytest.raises(ValueError):
+            await client.admin_get("patients/7/consents?reset=true#/consents", treat_404_as_none=True)
